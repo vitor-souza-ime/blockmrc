@@ -1,47 +1,38 @@
-"""Robust target/obstacle estimation under perception faults (MRC), evaluated in MuJoCo.
 
-Planar cylindrical base, real contact dynamics, ray-cast occlusion, synthetic detections.
-CPU only. Linux or Google Colab (uses fork-based multiprocessing).
-Usage: python mrc_experiment.py [--quick]
-"""
-import importlib.util, subprocess, sys
-for _pkg in ["mujoco", "numpy", "pandas", "scipy", "matplotlib", "jinja2"]:
-    if importlib.util.find_spec(_pkg) is None:
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", _pkg])
-
-import argparse, itertools, json, multiprocessing as mp, os, platform, shutil, time
-import matplotlib.pyplot as plt
-import mujoco
-import numpy as np
-import pandas as pd
-import scipy
+MODE = "FULL"   # CHECK, PILOT, FULL
+WORKERS = 2
+ENGINE = r'''"""MRC block influence study. Linux / Colab. Fixed protocol, no test fitting."""
+import os
+os.environ.setdefault("MUJOCO_GL","egl")
+os.environ["OPENBLAS_NUM_THREADS"]="1"
+import argparse,json,time,sys,hashlib,shutil,multiprocessing as mp
+from pathlib import Path
+import numpy as np,pandas as pd, scipy,mujoco
 from scipy.special import chndtr
 from scipy.stats import binomtest
-
+from PIL import Image
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 MAX_STEP, STEPS, R_OBS, R_GOAL, SIGMA = 0.12, 250, 0.5, 0.30, 0.05
-N_TEST, N_DEV = 120, 20
-DEV_SEED, TEST_SEED = 10_000, 20_000
-# The order of FAULTS is part of the random seed: do not reorder.
 FAULTS = ["nominal", "occlusion", "noise", "false_positive", "latency", "combined",
-          "model_mismatch", "ghost", "clustered"]
-HELD_OUT = ("ghost", "clustered")      # never used for tuning
-LEVELS = [0.3, 0.6, 0.9]               # 0.9 is never used for tuning
-BASELINES = ["bt", "bt_kf", "bt_kf_adaptive", "bt_median", "pda", "pda_adaptive"]
-ABLATIONS = ["mrc_no_mixture", "mrc_no_chance", "mrc_no_latency"]
-METHODS = BASELINES + ["mrc"] + ABLATIONS
-LABELS = {"bt": "BT", "bt_kf": "BT+KF", "bt_kf_adaptive": "BT+KF adaptive", "bt_median": "BT+median",
-          "pda": "PDA", "pda_adaptive": "PDA adaptive", "mrc": "MRC"}
-GRID_CHANCE = dict(alpha=[.05, .2, .4], delta=[.01, .1, .3])
-GRID_FIXED = dict(margin=[.6, .75, .9], stop=[.1, .15, .25])
-GRIDS = dict(mrc=GRID_CHANCE, **{m: GRID_FIXED for m in BASELINES if m != "bt"})
-PAR = {}                               # filled by tune()
+          "model_mismatch", "ghost", "clustered", "burst"]
 
-XML = """<mujoco><option timestep="0.02" integrator="implicitfast"/>
+METHODS=["KF","PDA","Median","MRC","ArrivalOnly","MotionOnly","BlockMRC","FixedSlow"]
+XML="""<mujoco><option timestep=".02" integrator="implicitfast"/>
+<visual><global offwidth="2400" offheight="1500"/><headlight ambient=".55 .55 .55"/></visual>
+<asset><texture name="tiles" type="2d" builtin="checker" width="512" height="512" rgb1=".79 .84 .87" rgb2=".7 .77 .81"/>
+<material name="floor" texture="tiles" texrepeat="8 8" texuniform="false"/></asset>
 <worldbody>
- <body name="robot" pos="0 0 0.5"><joint name="x" type="slide" axis="1 0 0"/><joint name="y" type="slide" axis="0 1 0"/>
-  <geom type="cylinder" size="0.25 0.5" mass="35" group="0"/></body>
- <body name="obstacle" mocap="true" pos="3 0 0.5"><geom type="cylinder" size="0.25 0.5" group="0"/></body>
- <body name="pillar" mocap="true" pos="3 2 0.5"><geom type="box" size="0.2 0.2 0.5" group="1" contype="0" conaffinity="0"/></body>
+<light pos="2 -3 7" dir="0 .3 -1"/>
+<geom type="box" size="5 4 .05" pos="3 0 -.05" material="floor" contype="0" conaffinity="0"/>
+<body name="robot" pos="0 0 .5"><joint type="slide" axis="1 0 0" name="x"/><joint type="slide" axis="0 1 0" name="y"/>
+<geom type="cylinder" size=".25 .5" mass="35" rgba=".03 .31 .77 1"/>
+<site type="cylinder" pos="0 0 .51" size=".16 .02" rgba=".2 .8 1 1"/></body>
+<body mocap="true"><geom type="cylinder" size=".25 .5" rgba=".82 .19 .08 1"/></body>
+<body mocap="true"><geom type="box" size=".2 .2 .5" group="1" rgba=".25 .29 .34 1" contype="0" conaffinity="0"/></body>
+<body mocap="true"><geom type="cylinder" size=".25 .5" rgba=".97 .48 .04 1"/></body>
+<body mocap="true"><geom type="cylinder" size=".3 .012" rgba=".02 .64 .29 1" contype="0" conaffinity="0"/></body>
 </worldbody>
 <actuator><velocity joint="x" kv="700"/><velocity joint="y" kv="700"/></actuator></mujoco>"""
 MODEL = mujoco.MjModel.from_xml_string(XML)
@@ -73,6 +64,12 @@ def make_world(seed, fault, level):
             t += 1
     fp = g.random((STEPS, 2)) < .35 * on("false_positive")
     fp_pos = g.uniform([0, -3], [7, 3], (STEPS, 2, 2))
+    if fault == "burst":
+        for i in range(2):
+            for start in range(30,STEPS,45):
+                stop=start+round(32*level)
+                fp[start:stop,i]=True
+                fp_pos[start:stop,i]=[goal,obstacle][i]+g.normal(0,.75,2)+g.normal(0,SIGMA,(stop-start,2))
     if fault == "ghost":                                # persistent false target at a fixed point
         fp = g.random((STEPS, 2)) < .6 * level
         fp_pos = np.broadcast_to(g.uniform([1, -2.5], [6, 2.5], (1, 2, 2)), (STEPS, 2, 2))
@@ -195,10 +192,11 @@ class Mixture:
                 mu = (weight[:, None] * Z).sum(0) / n
                 s2 = max(sig ** 2, (weight * ((Z - mu) ** 2).sum(1)).sum() / (2 * n))
                 pin = min(.98, max(.2, n / len(Z)))
-            loglik = np.log(total).sum()
+            d2=((Z-mu)**2).sum(1)
+            loglik=np.log(pin*np.exp(-d2/(2*s2))/(2*np.pi*s2)+(1-pin)*self.OUTLIER_DENSITY).sum()
             if best is None or loglik > best[0]:
-                best = (loglik, mu, s2 / n)
-        _, self.x, self.P = best
+                best = (loglik, mu, s2 / n, weight)
+        _, self.x, self.P, self.resp = best
 
 
 class Median:
@@ -233,96 +231,6 @@ def steer(pos, goal, obstacle, margin):
     return v / (np.linalg.norm(v) + 1e-9) * min(MAX_STEP, np.linalg.norm(goal - pos))
 
 
-def episode(method, w, par=None):
-    chance = method.startswith("mrc")
-    if method != "bt":
-        par = par or PAR["mrc" if chance else method]
-        est = [ESTIMATORS[method](), ESTIMATORS[method]()]
-    mujoco.mj_resetData(MODEL, DATA)
-    DATA.mocap_pos[0] = [*w["obstacle"], .5]
-    DATA.mocap_pos[1] = [*(w["pillar"] if w["use_pillar"] else (-20, -20)), .5]
-    mujoco.mj_forward(MODEL, DATA)
-    vis = np.ones((STEPS, 2), bool)
-    poses = np.zeros((STEPS, 2))
-    pos, hit, min_dist = np.zeros(2), False, np.inf
-    last, age = [None, None], [99, 99]
-    for t in range(STEPS):
-        poses[t] = pos
-        vis[t] = [visible(pos, w["goal"]), visible(pos, w["obstacle"])]
-        detections = sense(w, t, poses, vis)
-        if method == "bt":              # confidence threshold, short memory, latency compensated
-            for i, d in enumerate(detections):
-                age[i] += 1
-                if d is not None and d[1] >= 0.6:
-                    last[i], age[i] = poses[d[3]] + d[0], 0
-            goal, obstacle = last
-            margin, stop, ready = R_OBS + .25, .15, goal is not None
-            if age[0] > 20:
-                goal = None
-        else:
-            for i, d in enumerate(detections):
-                if d is None:
-                    est[i].update(None, 0)
-                    continue
-                z, _, sig, s = d
-                ref = pos if method == "mrc_no_latency" else poses[s]   # timestamp compensation
-                est[i].update(ref + z, sig)
-            goal, obstacle, Pg, Po = est[0].x, est[1].x, est[0].P, est[1].P
-            ready = goal is not None and (method != "bt_kf" or Pg < .02)
-            if chance:                  # chance-constrained margin and arrival declaration
-                k = np.sqrt(-2 * np.log(par["delta"]))
-                margin = R_OBS + .1 + min(k * np.sqrt(Po), .5)
-                stop = .15 if method == "mrc_no_chance" else R_GOAL
-                if method != "mrc_no_chance" and goal is not None:
-                    prob = chndtr(R_GOAL ** 2 / Pg, 2, np.sum((goal - pos) ** 2) / Pg)
-                    ready = prob >= 1 - par["alpha"]
-            else:
-                margin, stop = par["margin"], par["stop"]
-        if goal is None:                # search: small exploratory circle
-            step = .04 * np.array([np.cos(t / 5), np.sin(t / 5)])
-        elif ready and np.linalg.norm(goal - pos) < stop:               # declare arrival
-            ok = np.linalg.norm(w["goal"] - pos) < R_GOAL
-            return dict(success=ok and not hit, collision=hit, false_arrival=not ok,
-                        steps=t, min_distance=min_dist)
-        else:
-            step = steer(pos, goal, obstacle, margin)
-        DATA.ctrl[:] = np.zeros(2) + step / 0.1       # 10 Hz control, 50 Hz physics
-        for _ in range(5):
-            mujoco.mj_step(MODEL, DATA)
-            hit = hit or DATA.ncon > 0
-        pos = DATA.qpos[:2].copy()
-        min_dist = min(min_dist, np.linalg.norm(pos - w["obstacle"]))
-    return dict(success=False, collision=hit, false_arrival=False, steps=STEPS, min_distance=min_dist)
-
-
-# ---------------------------------------------------------------- experiment
-_DEV = []
-
-
-def _score(args):
-    method, par = args
-    return np.mean([episode(method, w, par)["success"] for w in _DEV])
-
-
-def _run(job):
-    fault, level, seed = job
-    w = make_world(TEST_SEED + seed, fault, level)
-    return [dict(fault=fault, level=level, seed=seed, method=m, **episode(m, w)) for m in METHODS]
-
-
-def tune(n_dev, ctx):
-    """Same budget (9 combinations) for MRC and for every tunable baseline."""
-    global _DEV
-    _DEV = [make_world(DEV_SEED + k, f, lv) for f in FAULTS[1:] if f not in HELD_OUT
-            for lv in (.3, .6) for k in range(n_dev)]
-    for method, grid in GRIDS.items():
-        candidates = [dict(zip(grid, v)) for v in itertools.product(*grid.values())]
-        with ctx.Pool() as pool:
-            scores = pool.map(_score, [(method, c) for c in candidates])
-        PAR[method] = candidates[int(np.argmax(scores))]
-        print(f"{method}: best {PAR[method]} (dev success {max(scores):.3f})", flush=True)
-
-
 def holm(p):
     p = np.asarray(p)
     adjusted, running = np.empty_like(p), 0.0
@@ -332,138 +240,255 @@ def holm(p):
     return adjusted
 
 
-def mcnemar(df, metric, others):
-    """Exact paired McNemar test, MRC against each method, globally and per condition."""
-    table = df.pivot_table(index=["fault", "level", "seed"], columns="method", values=metric,
-                           aggfunc="first").astype(bool)
-    rows = []
-    for (f, lv), q in [(("all", -1), table)] + list(table.groupby(level=[0, 1])):
-        for m in others:
-            b, c = int((q.mrc & ~q[m]).sum()), int((~q.mrc & q[m]).sum())
-            rows.append(dict(metric=metric, fault=f, level=lv, method=m, mrc=q.mrc.mean(), other=q[m].mean(),
-                             only_mrc=b, only_other=c, p=binomtest(b, b + c).pvalue if b + c else 1.0))
-    return pd.DataFrame(rows)
+def influence(e):
+    # Delete each contiguous block from the final responsibility-weighted mean.
+    # Frozen weights make this a sensitivity proxy, not a refitted jackknife.
+    if len(e.Z)<8:return .22
+    z=np.asarray(e.Z)
+    r=e.resp
+    b=np.arange(len(z))*4//len(z)
+    mass=np.bincount(b,r)
+    residual=z-e.x
+    shifts=np.array([np.bincount(b,r*d) for d in residual.T])
+    return min(.6,float(np.max(np.linalg.norm(shifts,axis=0)/np.maximum(r.sum()-mass,1e-9))))
 
+def frame(path):
+    mujoco.mj_forward(MODEL,DATA)
+    cam=mujoco.MjvCamera()
+    mujoco.mjv_defaultCamera(cam)
+    cam.lookat[:]=[3,0,.25]
+    cam.distance,cam.azimuth,cam.elevation=11,90,-60
+    with mujoco.Renderer(MODEL,height=1500,width=2400) as renderer:
+        renderer.update_scene(DATA,camera=cam)
+        Image.fromarray(renderer.render()).save(path,dpi=(300,300))
 
-def bootstrap_ci(x, n=2000):
-    g = np.random.default_rng(0)
-    x = np.asarray(x, float)
-    b = g.binomial(len(x), x.mean(), n) / len(x)
-    return pd.Series(dict(mean=x.mean(), low=np.quantile(b, .025), high=np.quantile(b, .975)))
+def episode(method,w,multi,phase,shot=None):
+    mujoco.mj_resetData(MODEL,DATA)
+    goal,obs=w['goal'],w['obstacle']
+    DATA.mocap_pos[0]=[*obs,.5]
+    DATA.mocap_pos[1]=[*(w['pillar'] if w['use_pillar'] else (-20,-20)),.5]
+    DATA.mocap_pos[3]=[*goal,.012]
+    def moving(t):return np.array([4.9,goal[1]*.8+1.45*np.sin(.058*t+phase)]) if multi else np.array([20.,20.])
+    E={'KF':lambda:Kalman(True),'PDA':lambda:PDA(True),'Median':Median}.get(method,Mixture)
+    a,b=E(),E()
+    poses=np.zeros((STEPS,2))
+    vis=np.ones((STEPS,2),bool)
+    hit=done=false=False
+    length=0.
+    clearance=100.
+    timings=[]; errors=[]; cover=[]; inf=[]
+    path=[]
+    for t in range(STEPS):
+        DATA.mocap_pos[2]=[*moving(t),.5]
+        mujoco.mj_forward(MODEL,DATA)
+        p=DATA.qpos[:2].copy()  # snapshot, never a live view of MuJoCo state
+        poses[t]=p
+        path.append(p.copy())
+        if shot and t==22:frame(shot)
+        vis[t]=[visible(p,goal),visible(p,obs)]
+        det=sense(w,t,poses,vis)
+        start=time.perf_counter_ns()
+        for e,d in zip((a,b),det):
+            e.update(None,0) if d is None else e.update(poses[d[3]]+d[0],d[2])
+        u=v=0.
+        if method in ('ArrivalOnly','MotionOnly','BlockMRC'):
+            u,v=influence(a),influence(b)
+        inf.append(max(u,v))
+        motion=method in ('BlockMRC','MotionOnly')
+        arrival=method in ('BlockMRC','ArrivalOnly')
+        if a.x is None:step=np.zeros(2)
+        else:
+            dist=np.linalg.norm(a.x-p)
+            radius=max(0,R_GOAL-(u if arrival else 0))
+            prob=chndtr(radius**2/a.P,2,dist**2/a.P)
+            done=bool(dist<R_GOAL and prob>=.9)
+            margin=.6+min(.5,np.sqrt(5.991*b.P))+(v if motion else 0)
+            ob=b.x
+            # Shared auxiliary range sensor, noisy current crossing obstacle position.
+            if multi:
+                extra=moving(t)+w['aux'][t]
+                if ob is None or np.linalg.norm(extra-p)<np.linalg.norm(ob-p):
+                    ob,margin=extra,.8
+            step=steer(p,a.x,ob,margin)
+            if motion:step*=max(.35,1/(1+4*max(u,v)))
+            if method=='FixedSlow':step*=.75
+        timings.append((time.perf_counter_ns()-start)/1e6)
+        if a.x is not None:
+            err=np.linalg.norm(a.x-goal)
+            errors.append(err**2)
+            cover.append(err**2<=5.991*a.P)
+        if done:
+            false=bool(np.linalg.norm(p-goal)>=R_GOAL)
+            break
+        DATA.ctrl[:]=step/.1
+        for j in range(5):
+            m=moving(t+j/5)
+            DATA.mocap_pos[2]=[*m,.5]
+            mujoco.mj_step(MODEL,DATA)
+            hit=hit or DATA.ncon>0
+            q=DATA.qpos[:2]
+            clearance=min(clearance,np.linalg.norm(q-obs)-.5,np.linalg.norm(q-moving(t+(j+1)/5))-.5)
+        length+=np.linalg.norm(DATA.qpos[:2]-p)
+    if not done:
+        path.append(DATA.qpos[:2].copy())
+    # Independent vectorized reconstruction, including the last timeout step.
+    check=float(np.linalg.norm(np.diff(np.asarray(path),axis=0),axis=1).sum())
+    if not np.isfinite(length) or abs(length-check)>1e-8 or length+1e-8<np.linalg.norm(path[-1]-path[0]):
+        raise ValueError("Invalid path length")
+    if shot:
+        pd.DataFrame(path,columns=['x','y']).to_csv(shot.with_suffix('.csv'),index=False)
+    return dict(method=method,success=bool(done and not hit and not false),collision=bool(hit),
+        false_arrival=false,timeout=not done,seconds=(t+int(not done))*.1,length_m=length,
+        clearance_m=clearance,goal_rmse_m=np.sqrt(np.mean(errors)) if errors else None,
+        coverage95=np.mean(cover) if cover else None,influence_m=np.mean(inf) if motion or arrival else None,
+        p95_ms=np.percentile(timings,95),p99_ms=np.percentile(timings,99))
 
+def world(job):
+    f,l,m,k=job
+    w=make_world(k,f,l)
+    g=np.random.default_rng([k,92,FAULTS.index(f),int(l*100)])
+    w['aux']=g.normal(0,.05,(STEPS,2))
+    return w,m,g.uniform(0,2*np.pi)
 
-def save(name):
-    plt.tight_layout()
-    plt.savefig(name + ".pdf", bbox_inches="tight")
-    plt.close()
+def run(job):
+    f,l,m,k=job
+    args=world(job)
+    return [dict(fault=f,level=l,multi=m,seed=k,**episode(method,*args)) for method in METHODS]
 
-
-def figures(df):
-    base = BASELINES + ["mrc"]
-    fig, axes = plt.subplots(3, 3, figsize=(15, 11), sharex=True, sharey=True)
-    for ax, f in zip(axes.flat, FAULTS[1:]):
-        for m in base:
-            s = df[(df.fault == f) & (df.method == m)].groupby("level").success.apply(bootstrap_ci).unstack()
-            ax.errorbar(s.index, s["mean"], yerr=[s["mean"] - s.low, s.high - s["mean"]],
-                        label=LABELS[m], marker="o", capsize=3)
-        ax.set(title=f.replace("_", " "), xlabel="intensity", ylabel="success rate")
-    axes.flat[-1].axis("off")
-    axes.flat[-1].legend(*axes.flat[0].get_legend_handles_labels(), loc="center")
-    save("fig_success_by_fault")
-
-    sub = df[df.method.isin(base)]
-    a = sub.groupby("method")[["success", "collision", "false_arrival"]].mean().loc[base]
-    a.rename(index=LABELS).plot.bar(figsize=(9, 4), rot=20)
-    plt.ylabel("rate")
-    plt.xlabel("")
-    save("fig_overall")
-
-    h = sub.pivot_table(index=["fault", "level"], columns="method", values="success")[base]
-    plt.figure(figsize=(8, 10))
-    plt.imshow(h, vmin=0, vmax=1, aspect="auto", cmap="viridis")
-    plt.colorbar(label="success rate")
-    plt.xticks(range(len(base)), [LABELS[m] for m in base], rotation=45, ha="right")
-    plt.yticks(range(len(h)), [f"{f.replace('_', ' ')} {lv}" for f, lv in h.index])
-    for i in range(len(h)):
-        for j in range(len(base)):
-            v = h.values[i, j]
-            plt.text(j, i, f"{v:.2f}", ha="center", va="center", fontsize=7, color="k" if v > .6 else "w")
-    save("fig_heatmap")
-
-    abl = df[df.method.isin(["mrc"] + ABLATIONS)].groupby("method").success.mean()
-    abl.sort_values().plot.barh(figsize=(7, 3))
-    plt.xlabel("success rate")
-    plt.ylabel("")
-    save("fig_ablation")
-
-    plt.figure(figsize=(7, 4))
-    for m in base:
-        x = np.sort(df[df.method == m].min_distance.replace(np.inf, np.nan).dropna())
-        plt.plot(x, np.arange(1, len(x) + 1) / len(x), label=LABELS[m])
-    plt.axvline(R_OBS, color="k", ls="--")
-    plt.xlim(.3, 1.5)
-    plt.xlabel("minimum distance to obstacle (m)")
-    plt.ylabel("cumulative fraction")
-    plt.legend()
-    save("fig_min_distance")
-
-
-def timings():
-    """Single-process cost of one estimator update."""
-    Z = np.random.default_rng(0).normal([3, 0], .1, (2000, 2))
-    rows = []
-    for name in ["bt_kf", "bt_kf_adaptive", "bt_median", "pda", "pda_adaptive", "mrc"]:
-        est = ESTIMATORS[name]()
-        t0 = time.perf_counter()
-        for z in Z:
-            est.update(z, SIGMA)
-        rows.append(dict(method=name, microseconds_per_update=(time.perf_counter() - t0) / len(Z) * 1e6))
-    pd.DataFrame(rows).to_csv("timings.csv", index=False)
-
-
-def report(df):
-    metrics = ["success", "collision", "false_arrival", "steps"]
-    df.groupby(["fault", "level", "method"])[metrics].mean().to_csv("summary.csv")
-    overall = df.groupby("method")[metrics].mean().loc[METHODS]
-    print(overall.round(3))
-    overall.to_latex("table_overall.tex", float_format="%.3f", escape=True)
-    df.pivot_table(index=["fault", "level"], columns="method", values="success").to_latex(
-        "table_by_fault.tex", float_format="%.2f", escape=True)
-    others = [m for m in METHODS if m != "mrc"]
-    tests = pd.concat([mcnemar(df, "success", others), mcnemar(df, "collision", others)], ignore_index=True)
-    tests["p_holm"] = holm(tests.p)              # one Holm family over all reported tests
-    tests.to_csv("tests.csv", index=False)
-    print(tests[tests.fault == "all"][["metric", "method", "only_mrc", "only_other", "p_holm"]].to_string(index=False))
-    figures(df)
-    timings()
-
+def report(df,out):
+    keys=['fault','level','multi','seed']
+    metrics=['success','collision','false_arrival','timeout','seconds','length_m','clearance_m','goal_rmse_m','coverage95','p95_ms','p99_ms']
+    df.to_csv(out/'episodes.csv',index=False)
+    df.groupby(keys[:-1]+['method'])[metrics].mean().to_csv(out/'conditions.csv')
+    avg=df.groupby('method')[metrics].mean()
+    avg.to_csv(out/'means.csv')
+    print(avg.iloc[:,:4].round(3))
+    rows=[]
+    rng=np.random.default_rng(431)
+    for metric in metrics[:4]:
+        x=df.pivot(index=keys,columns='method',values=metric).astype(int)
+        for method in METHODS:
+            if method=='BlockMRC':continue
+            d=(x.BlockMRC-x[method]).to_numpy()
+            n=sum(d!=0)
+            D=d.reshape(-1,df.seed.nunique())
+            sim=np.zeros(2000)
+            for group in D:sim+=rng.choice(group,(2000,len(group))).mean(1)/len(D)
+            lo,hi=np.quantile(sim,[.025,.975])
+            rows.append(dict(metric=metric,reference=method,difference=d.mean(),low=lo,high=hi,
+                discordant=n,p=binomtest(sum(d>0),n).pvalue if n else 1.))
+    tests=pd.DataFrame(rows)
+    tests['holm']=holm(tests.p)
+    tests.to_csv(out/'paired.csv',index=False)
+    fig,ax=plt.subplots(figsize=(9,5))
+    avg.loc[METHODS,metrics[:4]].plot.bar(ax=ax,color=['#157769','#b84930','#e6a73d','#526992'])
+    ax.set_ylabel('Episode fraction');ax.set_xlabel('');ax.tick_params(axis='x',rotation=30)
+    ax.legend(ncol=4,loc='lower center',bbox_to_anchor=(.5,1))
+    fig.tight_layout()
+    for ext in ['pdf','png']:fig.savefig(out/('outcomes.'+ext),dpi=300)
+    plt.close(fig)
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--quick", action="store_true", help="smoke test with very few seeds")
-    args, _ = ap.parse_known_args()              # ignores notebook kernel arguments
-    n_test, n_dev = (4, 2) if args.quick else (N_TEST, N_DEV)
-    out = "results_quick" if args.quick else "results"
-    os.makedirs(out, exist_ok=True)
-    os.chdir(out)
-    try:
-        ctx = mp.get_context("fork")
-        tune(n_dev, ctx)
-        jobs = [(f, lv, k) for f in FAULTS for lv in ([0.0] if f == "nominal" else LEVELS) for k in range(n_test)]
-        with ctx.Pool() as pool:
-            rows = [r for chunk in pool.map(_run, jobs, chunksize=20) for r in chunk]
-        df = pd.DataFrame(rows)
-        df.to_csv("episodes.csv", index=False)
-        report(df)
-        json.dump(PAR, open("parameters.json", "w"), indent=2)
-        json.dump(dict(python=platform.python_version(), mujoco=mujoco.__version__, numpy=np.__version__,
-                       pandas=pd.__version__, scipy=scipy.__version__, test_seeds_per_condition=n_test,
-                       dev_seeds_per_condition=n_dev), open("environment.json", "w"), indent=2)
-    finally:
-        os.chdir("..")
-    shutil.make_archive(out, "zip", out)
-    print(f"Done: {out}.zip")
-
-
-if __name__ == "__main__":
-    main()
+    ap=argparse.ArgumentParser()
+    ap.add_argument('--mode',choices=['CHECK','PILOT','FULL'],default='CHECK')
+    ap.add_argument('--root',default='results')
+    ap.add_argument('--workers',type=int,default=2)
+    args=ap.parse_args()
+    n,offset={'CHECK':(1,100),'PILOT':(4,1000),'FULL':(120,20000)}[args.mode]
+    jobs=[(f,l,m,k) for f in FAULTS for l in ([0.] if f=='nominal' else [.3,.6,.9])
+          for m in [False,True] for k in range(offset,offset+n)]
+    if args.mode=="CHECK":jobs=[x for x in jobs if x[1] in (0.,.9)]
+    code=Path(__file__).read_bytes()
+    ver=hashlib.sha256(code+mujoco.__version__.encode()+np.__version__.encode()).hexdigest()[:12]
+    out=Path(args.root)/(args.mode+'_'+ver)
+    out.mkdir(exist_ok=True,parents=True)
+    (out/'MRC.py').write_bytes(code)
+    (out/'environment.json').write_text(json.dumps(dict(mode=args.mode,python=sys.version,mujoco=mujoco.__version__,numpy=np.__version__,scipy=scipy.__version__,pandas=pd.__version__,workers=args.workers),indent=2))
+    print(out,len(jobs)*len(METHODS),'episodes',flush=True)
+    if not (out/'scene.png').exists():
+        episode('BlockMRC',*world(('combined',.6,True,77)),shot=out/'scene.png')
+    ck=out/'chunks';ck.mkdir(exist_ok=True)
+    rows=[];start=time.time();new=0
+    with mp.get_context('spawn').Pool(args.workers) as pool:
+        for i in range(0,len(jobs),10):
+            file=ck/f'{i:05}.json'
+            if file.exists():batch=json.loads(file.read_text())
+            else:
+                batch=pool.map(run,jobs[i:i+10],chunksize=1)
+                tmp=file.with_suffix('.tmp')
+                tmp.write_text(json.dumps(batch,allow_nan=False))
+                tmp.replace(file)
+                new+=len(batch)
+            rows.extend(r for group in batch for r in group)
+            count=len(rows)//len(METHODS)
+            eta=f"ETA {(time.time()-start)*(len(jobs)-count)/new/60:.1f} min" if new else "checkpoint"
+            print(f"{100*count/len(jobs):.2f}% | {len(rows)}/{len(jobs)*len(METHODS)} episodes | {eta}",flush=True)
+    df=pd.DataFrame(rows)
+    assert len(df)==len(jobs)*len(METHODS) and not df.duplicated(['fault','level','multi','seed','method']).any()
+    if not np.isfinite(df.length_m).all() or (df.length_m<0).any() or (df.loc[df.success,"length_m"]<5.699999).any():
+        raise ValueError("Distance audit failed")
+    df.groupby("method").length_m.describe().to_csv(out/"distance_audit.csv")
+    print("Distance audit OK (metres, 10 Hz)", flush=True)
+    report(df,out)
+    print(shutil.make_archive(str(out),'zip',out))
+if __name__=='__main__':main()
+'''
+def launch():
+    import os,sys,subprocess,tempfile,ctypes,threading,queue,time,importlib.util
+    from importlib import metadata
+    from pathlib import Path
+    colab='google.colab' in sys.modules or 'COLAB_RELEASE_TAG' in os.environ
+    if not colab:
+        try:colab=importlib.util.find_spec('google.colab') is not None
+        except ModuleNotFoundError:pass
+    root=Path('results')
+    env=os.environ.copy()
+    if colab:
+        from google.colab import drive
+        if not Path('/content/drive/MyDrive').is_dir():
+            print('Autorize o Google Drive.',flush=True)
+            drive.mount('/content/drive')
+        if not Path('/content/drive/MyDrive').is_dir():raise RuntimeError('Drive indisponível')
+        root=Path('/content/drive/MyDrive/BlockMRC_Distancia')
+        try:ctypes.CDLL('libOSMesa.so.8')
+        except OSError:
+            print('Instalando OSMesa...',flush=True)
+            subprocess.run(['apt-get','update','-qq'],check=True)
+            subprocess.run(['apt-get','install','-y','-qq','libosmesa6'],check=True)
+            ctypes.CDLL('libOSMesa.so.8')
+        env.update(MUJOCO_GL='osmesa',PYOPENGL_PLATFORM='osmesa')
+    deps={'numpy':'numpy','scipy':'scipy','pandas':'pandas','matplotlib':'matplotlib','PIL':'Pillow','OpenGL':'PyOpenGL'}
+    pkgs=[v for k,v in deps.items() if importlib.util.find_spec(k) is None]
+    try:version=metadata.version('mujoco')
+    except metadata.PackageNotFoundError:version=None
+    if version!='4.2.0':pkgs.append('mujoco==4.2.0')
+    if pkgs:
+        print('Instalando',*pkgs,flush=True)
+        subprocess.run([sys.executable,'-m','pip','install','-q',*pkgs],check=True)
+    print('Modo',MODE,'| Saída',root,flush=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        script=Path(tmp)/'MRC.py'
+        script.write_bytes(ENGINE.encode())
+        proc=subprocess.Popen([sys.executable,'-u',str(script),'--mode',MODE,'--workers',str(WORKERS),'--root',str(root)],env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1)
+        lines=queue.Queue()
+        def read():
+            try:
+                for line in proc.stdout:lines.put(line.rstrip())
+            finally:lines.put(None)
+        threading.Thread(target=read,daemon=True).start()
+        last=time.monotonic()
+        try:
+            while True:
+                try:line=lines.get(timeout=15)
+                except queue.Empty:
+                    print(f'Aguardando atualização há {int(time.monotonic()-last)} s',flush=True)
+                    continue
+                if line is None:break
+                last=time.monotonic()
+                print(line,flush=True)
+            if proc.wait():raise RuntimeError('Erro na simulação. Confira o log acima.')
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait()
+if __name__=='__main__':launch()
