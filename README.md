@@ -6,8 +6,28 @@ BlockMRC estimates how much a goal or obstacle position depends on a short run o
 
 [Run in Colab](#run-in-google-colab) · [Run locally](#run-locally) · [Results](#benchmark-results) · [Download archived results](./results.zip)
 
-> [!IMPORTANT]
-> The archived [results.zip](./results.zip) comes from the original run. Its `length_m` values are incorrectly zero. Use the current [main.py](./main.py) to regenerate distances. The corrected run reproduced all 53,760 original success, collision, false-arrival and timeout flags, as well as all simulated episode durations.
+![BlockMRC in MuJoCo, with a blue mobile robot, a green goal and two cylindrical obstacles](scene.png)
+
+*Illustrative scene at 2.2 s, seed 77. The gray pillar occludes the sensor. The orange cylinder crosses the robot's path.*
+
+## Reproduce the results without running MuJoCo
+
+From the repository root, run the following in a Python environment with pip:
+
+```bash
+python -m pip install numpy pandas matplotlib
+python extension.py
+```
+
+[extension.py](extension.py) runs [analysis.py](analysis.py) and six additional plots. It reads the corrected [results.zip](results.zip) directly and writes 14 PDF charts and a regenerated `contrasts.csv` to `paper/`. The [reference contrasts](contrasts.csv) in the repository root remain unchanged. To analyze a different full run, pass its ZIP or episode CSV as an argument.
+
+```bash
+python extension.py path/to/FULL_run.zip
+```
+
+[flow.dot](flow.dot) contains the decision diagram. With Graphviz installed, render it using `dot -Tpdf flow.dot -o paper/flow.pdf`.
+
+The archive contains 53,760 episodes with corrected path lengths sampled at 10 Hz. The simulation engine inside the archive matches [main.py](main.py). The earlier archive with zero distances is superseded.
 
 ## How it works
 
@@ -58,6 +78,8 @@ xychart-beta
 
 Compared with MRC, BlockMRC completed **123 more missions** (6,183 vs. 6,060), recorded **48 fewer collision episodes** (106 vs. 154) and **75 fewer false arrivals** (484 vs. 559). Mean duration increased by 1.29 s.
 
+Across the 5,998 scenarios where both MRC and BlockMRC succeeded, mean distance increased from **6.535 m to 6.587 m** (+0.80%) and mean simulated duration from **5.717 s to 6.986 s** (+22.20%). This comparison excludes premature stops and all other failed missions.
+
 ### Where the method helps and where it fails
 
 | Fault regime | MRC successes | BlockMRC successes | Change |
@@ -85,7 +107,7 @@ The default is **FULL** with two workers. Progress includes completed episodes a
 
 ## Run locally
 
-Use Linux with Python and an EGL-capable offscreen rendering setup. The launcher installs Python dependencies into the active environment, including MuJoCo 4.2.0. A dedicated environment keeps these dependencies isolated.
+The full run used Python 3.13.18 with the numerical package versions in [requirements.txt](requirements.txt). Use Linux with Python and an EGL-capable offscreen rendering setup. The launcher installs Python dependencies into the active environment, including MuJoCo 4.2.0. A dedicated environment keeps these dependencies isolated.
 
 ```bash
 git clone https://github.com/vitor-souza-ime/blockmrc.git
@@ -109,13 +131,15 @@ cat archived_results/means.csv
 | `episodes.csv` | One record per fault, level, layout, seed and method |
 | `conditions.csv`, `means.csv` | Condition-level and overall summaries |
 | `paired.csv` | Episode-level McNemar comparisons with Holm adjustment |
-| `distance_audit.csv` | Path-length summaries from the corrected launcher only |
+| `distance_audit.csv` | Path-length summaries by method |
 | `scene.png`, `scene.csv` | Illustrative simulation frame and robot trajectory from a separate seed |
 | `outcomes.png`, `outcomes.pdf` | Outcome charts |
 | `environment.json`, `MRC.py` | Runtime metadata and exact simulation engine for that run |
 | `chunks/` | Checkpoint files |
 
-For new simulations, run the repository's `main.py`. The engine inside the archived ZIP preserves the original implementation.
+### Statistical analysis
+
+The grouped comparisons average the two layouts within each fault, severity and seed. The script resamples these groups within each condition for 10,000 bootstrap replicates (seed 871). It uses two-sided sign flips with Holm adjustment across ten binary contrasts. Estimated differences are BlockMRC minus the reference. The simulator's `paired.csv` is a separate episode-level analysis.
 
 ## Experimental scope
 

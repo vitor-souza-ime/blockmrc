@@ -1,0 +1,19 @@
+digraph G {
+graph[rankdir=TB,bgcolor=white,nodesep=.23,ranksep=.25,pad=.06]
+node[shape=box,style="rounded,filled",fontname="DejaVu Sans",fontsize=11,color="#194464",fillcolor="#eef5fa",height=.37]
+edge[fontname="DejaVu Sans",fontsize=10,arrowsize=.62,color="#194464"]
+a[label="Time-aligned detections"]
+b[label="Fit goal and obstacle mixtures"]
+c[label="Four block sums per object"]
+d[label="Contract goal disk"]
+e[label="Arrival accepted?",shape=diamond,style=filled,fillcolor="#fff1d8"]
+f[label="Stop and evaluate"]
+g[label="Select obstacle and margin"]
+h[label="Scale step and move"]
+i[label="Next cycle"]
+a->b->c->d->e
+e->f[label=" Yes"]
+e->g[label=" No"]
+g->h->i
+c->g[style=dashed,label=" Motion\n influence"]
+}
